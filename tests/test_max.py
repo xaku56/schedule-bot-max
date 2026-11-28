@@ -1,0 +1,161 @@
+import datetime as dt
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from app.max_api import MaxAPI
+from app.max_bot import MaxBot
+from app.schedule_service import ScheduleSnapshot
+from app.storage import Storage
+
+
+def message(text, user_id=7, chat_type="dialog"):
+    return {
+        "update_type": "message_created",
+        "message": {
+            "sender": {"user_id": user_id, "is_bot": False},
+            "recipient": {"chat_type": chat_type, "chat_id": 90},
+            "body": {"text": text},
+        },
+    }
+
+
+class MaxAPITests(unittest.TestCase):
+    @patch("app.max_api.http.client.HTTPSConnection")
+    def test_updates_and_message_use_max_api(self, connection_type):
+        connection = connection_type.return_value
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.read.side_effect = [
+            b'{"marker": 44, "updates": []}',
+            b'{"message": {}}',
+        ]
+        api = MaxAPI("test-token")
+        self.assertEqual(api.updates(32), (44, []))
+        api.send(7, "Меню", buttons=[["Сегодня", "Завтра"]])
+
+        poll, send = connection.request.call_args_list
+        self.assertEqual(poll.args[0], "GET")
+        self.assertIn("marker=32", poll.args[1])
+        self.assertIn("timeout=30", poll.args[1])
+        self.assertEqual(send.args, ("POST", "/messages?user_id=7"))
+        self.assertEqual(send.kwargs["headers"]["Authorization"], "test-token")
+        self.assertEqual(
+            json.loads(send.kwargs["body"])["attachments"][0],
+            {
+                "type": "inline_keyboard",
+                "payload": {
+                    "buttons": [
+                        [
+                            {"type": "message", "text": "Сегодня"},
+                            {"type": "message", "text": "Завтра"},
+                        ]
+                    ]
+                },
+            },
+        )
+
+    @patch("app.max_api.http.client.HTTPSConnection")
+    def test_rejects_invalid_update_page(self, connection_type):
+        response = connection_type.return_value.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"marker": 44, "updates": null}'
+        with self.assertRaisesRegex(TypeError, "Invalid MAX update page"):
+            MaxAPI("test-token").updates(None)
+
+    @patch("app.max_api.http.client.HTTPSConnection")
+    def test_splits_long_schedule_without_broken_html(self, connection_type):
+        connection = connection_type.return_value
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"message": {}}'
+        api = MaxAPI("test-token")
+        api.send(7, "<b>" + "а" * 3900 + "</b>\n" + "б" * 200, formatted=True)
+        bodies = [
+            json.loads(call.kwargs["body"])
+            for call in connection.request.call_args_list
+        ]
+        self.assertEqual(bodies, [{"text": "а" * 3900}, {"text": "б" * 200}])
+
+
+class MaxBotTests(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.storage = Storage(Path(directory))
+        snapshot = ScheduleSnapshot(
+            {
+                "groups": {
+                    "11 арх": {
+                        "course": 1,
+                        "days": {
+                            "понедельник": {
+                                "числитель": [
+                                    {
+                                        "pair": 1,
+                                        "teacher": "Иванов И. И.",
+                                        "subject": "Рисунок",
+                                        "room": "101",
+                                    },
+                                ]
+                            }
+                        },
+                    },
+                }
+            }
+        )
+        self.schedules = Mock()
+        self.schedules.snapshot.return_value = snapshot
+        self.replacements = Mock()
+        self.replacements.find_for_date.return_value = None
+        self.api = Mock()
+        self.today = dt.date(2026, 10, 12)
+        self.bot = MaxBot(
+            self.api, self.storage, self.schedules, self.replacements, self.today
+        )
+
+    def test_start_offers_menu(self):
+        self.bot.handle(
+            {"update_type": "bot_started", "user": {"user_id": 7}}, self.today
+        )
+        self.assertEqual(self.api.send.call_args.args[0], 7)
+        self.assertIn("Сегодня", self.api.send.call_args.kwargs["buttons"][0])
+
+    def test_group_selection_persists_and_applies_replacement(self):
+        self.bot.handle(message("/group 11АРХ"), self.today)
+        self.assertEqual(
+            Storage(self.storage.data_dir).get_binding(7, None)["target_name"], "11 арх"
+        )
+        self.replacements.find_for_date.return_value = {"name": "12.10.2026.docx"}
+        self.replacements.replacements_for_item.return_value = {
+            "11 арх": [
+                {
+                    "pair": "I",
+                    "group": "11 АРХ",
+                    "from": "",
+                    "to": "Петров П.П. (Живопись)",
+                    "room": "102",
+                }
+            ]
+        }
+        self.bot.handle(message("Сегодня"), self.today)
+        reply = self.api.send.call_args.args[1]
+        self.assertIn("Живопись", reply)
+        self.assertIn("ЗАМЕНА", reply)
+
+    def test_teacher_search_and_tomorrow(self):
+        self.bot.handle(message("/teacher иванов"), self.today)
+        self.assertEqual(self.storage.get_binding(7, None)["target_type"], "teacher")
+        self.bot.handle(message("/tomorrow"), self.today - dt.timedelta(days=1))
+        self.replacements.find_for_date.assert_called_once_with(self.today)
+        self.assertIn("Рисунок", self.api.send.call_args.args[1])
+        self.assertIn("Файл замен", self.api.send.call_args.args[1])
+
+    def test_groups_and_other_users_do_not_use_the_saved_selection(self):
+        self.bot.handle(message("/group 11АРХ"), self.today)
+        self.api.reset_mock()
+        self.bot.handle(message("/today", chat_type="chat"), self.today)
+        self.api.send.assert_not_called()
+        self.bot.handle(message("/today", user_id=8), self.today)
+        self.assertIn("Выберите", self.api.send.call_args.args[1])
