@@ -11,12 +11,12 @@ from app.schedule_service import ScheduleSnapshot
 from app.storage import Storage
 
 
-def message(text, user_id=7, chat_type="dialog"):
+def message(text, user_id=7, chat_type="dialog", chat_id=90):
     return {
         "update_type": "message_created",
         "message": {
             "sender": {"user_id": user_id, "is_bot": False},
-            "recipient": {"chat_type": chat_type, "chat_id": 90},
+            "recipient": {"chat_type": chat_type, "chat_id": chat_id},
             "body": {"text": text},
         },
     }
@@ -153,13 +153,64 @@ class MaxBotTests(unittest.TestCase):
         self.assertIn("Рисунок", self.api.send.call_args.args[1])
         self.assertIn("Файл замен", self.api.send.call_args.args[1])
 
-    def test_groups_and_other_users_do_not_use_the_saved_selection(self):
-        self.bot.handle(message("/group 11АРХ"), self.today)
-        self.api.reset_mock()
-        self.bot.handle(message("/today", chat_type="chat"), self.today)
-        self.api.send.assert_not_called()
+    def test_group_selection_is_shared_but_does_not_override_private_selection(self):
+        chat = {"chat_type": "chat", "chat_id": 7}
+        self.bot.handle(message("/group 11 АРХ", **chat), self.today)
+        self.assertIsNone(self.storage.get_binding(7, None))
+        self.bot.handle(message("/today", user_id=8, **chat), self.today)
+        self.assertIn("Рисунок", self.api.send.call_args.args[1])
+        self.assertTrue(self.api.send.call_args.kwargs["group"])
         self.bot.handle(message("/today", user_id=8), self.today)
         self.assertIn("Выберите", self.api.send.call_args.args[1])
+
+    def test_group_calendar_link_goes_only_to_requester(self):
+        self.bot.calendar_public_url = "https://calendar.example.org"
+        chat = {"chat_type": "chat", "chat_id": -90}
+        self.bot.handle(message("/group 11 АРХ", **chat), self.today)
+        self.api.reset_mock()
+        self.bot.handle(message("/calendar link", **chat), self.today)
+        private, public = self.api.send.call_args_list
+        self.assertEqual(private.args[0], 7)
+        self.assertIn("https://calendar.example.org/calendar/", private.args[1])
+        self.assertTrue(private.kwargs["disable_link_preview"])
+        self.assertEqual(public.args[0], -90)
+        self.assertTrue(public.kwargs["group"])
+        self.assertNotIn("/calendar/", public.args[1])
+
+        self.bot.handle(message("/calendar short", **chat), self.today)
+        subscription = self.storage.calendar_subscription(-90, 1, 7)
+        data = self.storage.calendar_feed_data(
+            subscription["token"], self.today, self.today
+        )
+        self.assertEqual(data[0]["title_format"], "short")
+        self.bot.handle(message("/calendar revoke", **chat), self.today)
+        self.assertIsNotNone(
+            self.storage.calendar_feed_data(
+                subscription["token"], self.today, self.today
+            )
+        )
+        self.bot.handle(message("/calendar confirm", **chat), self.today)
+        self.assertIsNone(
+            self.storage.calendar_feed_data(
+                subscription["token"], self.today, self.today
+            )
+        )
+
+    def test_autopost_toggle_is_scoped_to_the_shared_group(self):
+        chat = {"chat_type": "chat", "chat_id": -90}
+        self.bot.handle(message("/autopost on", **chat), self.today)
+        self.assertEqual(self.storage.autopost_bindings(), [])
+        self.bot.handle(message("/group 11 АРХ", **chat), self.today)
+        self.bot.handle(message("/autopost on", **chat), self.today)
+        self.assertEqual(
+            [
+                (row["chat_id"], row["thread_id"])
+                for row in self.storage.autopost_bindings()
+            ],
+            [(-90, 1)],
+        )
+        self.bot.handle(message("/autopost off", **chat), self.today)
+        self.assertEqual(self.storage.autopost_bindings(), [])
 
     def test_explicit_date_and_invalid_date(self):
         self.bot.handle(message("/group 11 АРХ"), self.today)

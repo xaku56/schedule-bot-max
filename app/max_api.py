@@ -66,7 +66,13 @@ class MaxAPI:
         *,
         buttons: list[list[str]] | None = None,
         formatted: bool = False,
+        group: bool = False,
+        disable_link_preview: bool = False,
     ) -> None:
+        address = "chat_id" if group else "user_id"
+        query = {address: user_id}
+        if disable_link_preview:
+            query["disable_link_preview"] = "true"
         if len(text) > MAX_MESSAGE_LENGTH:
             if formatted:
                 text = html.unescape(re.sub(r"</?[bi]>", "", text))
@@ -77,9 +83,7 @@ class MaxAPI:
                     end = MAX_MESSAGE_LENGTH
                 chunk, text = text[:end].rstrip(), text[end:].lstrip("\n")
                 if chunk:
-                    self._request(
-                        "POST", "/messages", {"user_id": user_id}, {"text": chunk}
-                    )
+                    self._request("POST", "/messages", query, {"text": chunk})
 
         body: dict[str, Any] = {"text": text}
         if formatted:
@@ -97,4 +101,4 @@ class MaxAPI:
                 }
             ]
         if text or buttons:
-            self._request("POST", "/messages", {"user_id": user_id}, body)
+            self._request("POST", "/messages", query, body)

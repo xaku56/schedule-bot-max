@@ -4,6 +4,7 @@ import datetime as dt
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 DEFAULT_SCHEDULE_URL = "https://disk.yandex.ru/d/tF4sAFicQhzBdA"
 DEFAULT_REPLACEMENTS_URL = "https://disk.yandex.ru/d/F_GFm6_Qi9GYAQ"
@@ -20,6 +21,31 @@ def _load_env_file(path: Path = Path(".env")) -> None:
         os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
 
+def parse_calendar_public_url(value: str) -> str:
+    url = value.strip()
+    if not url:
+        return ""
+    url = url.rstrip("/")
+    error = "CALENDAR_PUBLIC_URL must be an HTTPS origin"
+    if any(char.isspace() or char in "\\\"'=?#" for char in url):
+        raise ValueError(error)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        raise ValueError(error) from None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.path
+        or port == 0
+        or parsed.netloc.endswith(":")
+    ):
+        raise ValueError(error)
+    return url
+
+
 @dataclass(frozen=True)
 class Config:
     token: str = field(repr=False)
@@ -30,6 +56,10 @@ class Config:
     numerator_week_start: dt.date
     refresh_interval_minutes: int
     log_level: str
+    calendar_public_url: str = ""
+    calendar_port: int = 8765
+    replacement_check_minutes: int = 10
+    autopost_enabled: bool = True
 
     @property
     def expected_semester(self) -> str:
@@ -54,6 +84,9 @@ class Config:
         if week_start.weekday() != 0:
             raise ValueError("NUMERATOR_WEEK_START must be a Monday")
 
+        calendar_port = int(os.getenv("CALENDAR_PORT", "8765"))
+        if not 1 <= calendar_port <= 65535:
+            raise ValueError("CALENDAR_PORT must be between 1 and 65535")
         return cls(
             token=token,
             schedule_url=os.getenv("SCHEDULE_YANDEX_URL", DEFAULT_SCHEDULE_URL).strip(),
@@ -67,4 +100,13 @@ class Config:
                 5, int(os.getenv("SCHEDULE_REFRESH_MINUTES", "60"))
             ),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
+            calendar_public_url=parse_calendar_public_url(
+                os.getenv("CALENDAR_PUBLIC_URL", "")
+            ),
+            calendar_port=calendar_port,
+            replacement_check_minutes=max(
+                1, int(os.getenv("REPLACEMENT_CHECK_MINUTES", "10"))
+            ),
+            autopost_enabled=os.getenv("AUTOPOST_ENABLED", "true").strip().casefold()
+            in {"1", "true", "on", "yes", "да"},
         )
