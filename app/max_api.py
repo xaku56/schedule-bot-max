@@ -4,23 +4,32 @@ import html
 import http.client
 import json
 import re
+import time
 from typing import Any
 from urllib.parse import urlencode
 
 API_HOST = "platform-api2.max.ru"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_MESSAGE_LENGTH = 4000
+UPDATE_TYPES = ("bot_started", "message_created")
 
 
 class MaxAPIError(RuntimeError):
     def __init__(self, status: int):
-        super().__init__(f"MAX API returned HTTP {status}")
+        message = (
+            "MAX API rejected the request"
+            if status == 200
+            else f"MAX API returned HTTP {status}"
+        )
+        super().__init__(message)
         self.status = status
 
 
 class MaxAPI:
     def __init__(self, token: str):
         self._token = token
+        self._next_send = 0.0
+        self._next_by_peer: dict[tuple[str, int], float] = {}
 
     def _request(
         self, method: str, endpoint: str, query: dict, body: dict | None = None
@@ -32,9 +41,8 @@ class MaxAPI:
             headers["Content-Type"] = "application/json"
             data = json.dumps(body, ensure_ascii=False).encode("utf-8")
         try:
-            connection.request(
-                method, f"{endpoint}?{urlencode(query)}", body=data, headers=headers
-            )
+            url = f"{endpoint}?{urlencode(query)}" if query else endpoint
+            connection.request(method, url, body=data, headers=headers)
             response = connection.getresponse()
             if response.status != 200:
                 raise MaxAPIError(response.status)
@@ -46,18 +54,72 @@ class MaxAPI:
         result = json.loads(raw)
         if not isinstance(result, dict):
             raise TypeError("Unexpected MAX API response")
+        if result.get("success") is False:
+            raise MaxAPIError(200)
         return result
 
-    def updates(self, marker: int | None) -> tuple[int, list[dict[str, Any]]]:
-        query = {"timeout": 30, "limit": 50, "types": "bot_started,message_created"}
+    def updates(self, marker: int | None) -> tuple[int | None, list[dict[str, Any]]]:
+        query = {"timeout": 30, "limit": 50, "types": ",".join(UPDATE_TYPES)}
         if marker is not None:
             query["marker"] = marker
         result = self._request("GET", "/updates", query)
         next_marker = result.get("marker")
+        if next_marker is None:
+            next_marker = marker
         updates = result.get("updates")
-        if type(next_marker) is not int or not isinstance(updates, list):
+        if (next_marker is not None and type(next_marker) is not int) or not isinstance(
+            updates, list
+        ):
             raise TypeError("Invalid MAX update page")
         return next_marker, [update for update in updates if isinstance(update, dict)]
+
+    def register_webhook(self, url: str, secret: str) -> None:
+        result = self._request(
+            "POST",
+            "/subscriptions",
+            {},
+            {"url": url, "secret": secret, "update_types": UPDATE_TYPES},
+        )
+        if result.get("success") is not True:
+            raise MaxAPIError(200)
+
+    def register_commands(self, commands: dict[str, str]) -> None:
+        self._request(
+            "PATCH",
+            "/me/commands",
+            {},
+            {
+                "commands": [
+                    {"name": name, "description": description}
+                    for name, description in commands.items()
+                ]
+            },
+        )
+
+    def _send_chunk(self, peer: tuple[str, int], query: dict, body: dict) -> None:
+        for attempt in range(4):
+            now = time.monotonic()
+            self._next_by_peer = {
+                key: deadline
+                for key, deadline in self._next_by_peer.items()
+                if deadline > now
+            }
+            delay = max(self._next_send, self._next_by_peer.get(peer, 0.0)) - now
+            if delay > 0:
+                time.sleep(delay)
+            now = time.monotonic()
+            self._next_send = now + 0.04
+            self._next_by_peer[peer] = now + 0.51
+            try:
+                self._request("POST", "/messages", query, body)
+            except MaxAPIError as error:
+                if attempt == 3 or not (
+                    error.status == 429 or 500 <= error.status <= 599
+                ):
+                    raise
+                time.sleep(2**attempt)
+            else:
+                return
 
     def send(
         self,
@@ -70,6 +132,7 @@ class MaxAPI:
         disable_link_preview: bool = False,
     ) -> None:
         address = "chat_id" if group else "user_id"
+        peer = (address, user_id)
         query = {address: user_id}
         if disable_link_preview:
             query["disable_link_preview"] = "true"
@@ -83,7 +146,7 @@ class MaxAPI:
                     end = MAX_MESSAGE_LENGTH
                 chunk, text = text[:end].rstrip(), text[end:].lstrip("\n")
                 if chunk:
-                    self._request("POST", "/messages", query, {"text": chunk})
+                    self._send_chunk(peer, query, {"text": chunk})
 
         body: dict[str, Any] = {"text": text}
         if formatted:
@@ -101,4 +164,4 @@ class MaxAPI:
                 }
             ]
         if text or buttons:
-            self._request("POST", "/messages", query, body)
+            self._send_chunk(peer, query, body)

@@ -286,12 +286,12 @@ class Storage:
 
     def revoke_calendars(
         self, chat_id: int, thread_id: int | None, user_id: int = 0
-    ) -> None:
+    ) -> int:
         with self.connect() as db:
-            db.execute(
+            return db.execute(
                 "DELETE FROM calendar_subscriptions WHERE chat_id=? AND thread_id=? AND user_id=?",
                 (chat_id, thread_id or 0, user_id),
-            )
+            ).rowcount
 
     def set_calendar_format(self, user_id: int, title_format: str) -> None:
         if user_id <= 0 or title_format not in {"short", "full"}:

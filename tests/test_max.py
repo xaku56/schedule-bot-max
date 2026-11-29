@@ -190,6 +190,7 @@ class MaxBotTests(unittest.TestCase):
             )
         )
         self.bot.handle(message("/calendar confirm", **chat), self.today)
+        self.assertIn("Отозвано ссылок: 1", self.api.send.call_args.args[1])
         self.assertIsNone(
             self.storage.calendar_feed_data(
                 subscription["token"], self.today, self.today
@@ -250,3 +251,13 @@ class MaxBotTests(unittest.TestCase):
             "/preview 12.10.2026 teacher Иванов П. П.", self.api.send.call_args.args[1]
         )
         self.assertIsNone(self.storage.get_binding(7, None))
+
+    def test_group_messages_use_explicit_commands(self):
+        chat = {"chat_type": "chat", "chat_id": -90}
+        self.bot.handle(message("/group 11 АРХ", **chat), self.today)
+        self.assertIn("/tomorrow", self.api.send.call_args.kwargs["buttons"][0])
+        self.api.reset_mock()
+        self.bot.handle(message("Завтра", **chat), self.today)
+        self.api.send.assert_not_called()
+        self.bot.handle(message("/tomorrow", **chat), self.today)
+        self.api.send.assert_called_once()

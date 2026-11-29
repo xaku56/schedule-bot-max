@@ -24,8 +24,23 @@ from .schedule_formatter import (
 from .schedule_service import ScheduleRepository, ScheduleSnapshot, parse_flexible_date
 from .storage import Storage
 from .teacher_schedule import available_teachers, teacher_key, teacher_names
+from .webhook import Webhook
 
 logger = logging.getLogger(__name__)
+
+COMMANDS = {
+    "start": "Главное меню",
+    "group": "Список групп или выбор группы",
+    "teacher": "Поиск и выбор преподавателя",
+    "today": "Расписание на сегодня",
+    "tomorrow": "Расписание на завтра",
+    "date": "Расписание на указанную дату",
+    "week": "Неделя: числитель и знаменатель",
+    "preview": "Разово посмотреть другое расписание",
+    "calendar": "Личная ссылка календаря",
+    "autopost": "Управление автоотправкой",
+}
+
 
 MENU = [
     ["Сегодня", "Завтра"],
@@ -115,6 +130,8 @@ class MaxBot:
             return
         chat = Conversation(chat_id, user_id, group=chat_type == "chat")
         text = text.strip()
+        if chat.group and not text.startswith("/"):
+            return
         parts = ALIASES.get(text.casefold(), text).split(maxsplit=1)
         if not parts:
             return
@@ -143,6 +160,8 @@ class MaxBot:
         buttons: list[list[str]] | None = None,
         formatted: bool = False,
     ) -> None:
+        if chat.group and buttons:
+            buttons = [[ALIASES[label.casefold()] for label in row] for row in buttons]
         self.api.send(
             chat.chat_id, text, buttons=buttons, formatted=formatted, group=chat.group
         )
@@ -449,6 +468,19 @@ def _refresh_schedule(config: Config, schedules: ScheduleRepository) -> None:
         logger.exception("Schedule refresh failed; using the existing cache")
 
 
+def _process_update(bot: MaxBot, update: dict[str, Any], timezone: dt.tzinfo) -> None:
+    try:
+        bot.handle(update, dt.datetime.now(timezone).date())
+    except MaxAPIError as error:
+        if error.status in {401, 405}:
+            raise
+        logger.warning("MAX rejected a reply: %s", error)
+        if error.status == 429:
+            time.sleep(1)
+    except (OSError, http.client.HTTPException, TypeError, ValueError, OverflowError):
+        logger.exception("Could not handle MAX update")
+
+
 def run(config: Config) -> None:
     timezone = ZoneInfo(config.timezone)
     storage = Storage(config.data_dir)
@@ -478,12 +510,32 @@ def run(config: Config) -> None:
     _refresh_schedule(config, schedules)
     validate_semester()
     storage.cleanup_autopost_history()
+    try:
+        api.register_commands(COMMANDS)
+    except (
+        MaxAPIError,
+        OSError,
+        http.client.HTTPException,
+        TypeError,
+        ValueError,
+    ) as error:
+        if isinstance(error, MaxAPIError) and error.status == 401:
+            raise
+        logger.exception("Could not register MAX commands")
+    webhook = (
+        Webhook(storage, config.webhook_port, config.webhook_secret)
+        if config.webhook_url
+        else None
+    )
     marker = None
     next_refresh = time.monotonic() + config.refresh_interval_minutes * 60
     next_autopost = 0.0
     retry_delay = 1
     try:
         calendar.start()
+        if webhook:
+            webhook.start()
+            logger.info("MAX webhook listening on 127.0.0.1:%s", webhook.port)
         while True:
             now = time.monotonic()
             if now >= next_refresh:
@@ -497,6 +549,13 @@ def run(config: Config) -> None:
                         "Could not check replacements for automatic delivery"
                     )
                 next_autopost = time.monotonic() + config.replacement_check_minutes * 60
+
+            if webhook:
+                if delivery := webhook.receive(timeout=1):
+                    event_id, update = delivery
+                    _process_update(bot, update, timezone)
+                    webhook.complete(event_id)
+                continue
 
             try:
                 next_marker, updates = api.updates(marker)
@@ -515,16 +574,9 @@ def run(config: Config) -> None:
                 continue
             retry_delay = 1
             for update in updates:
-                try:
-                    bot.handle(update, dt.datetime.now(timezone).date())
-                except MaxAPIError as error:
-                    if error.status in {401, 405}:
-                        raise
-                    logger.warning("MAX rejected a reply: HTTP %s", error.status)
-                    if error.status == 429:
-                        time.sleep(1)
-                except (OSError, http.client.HTTPException, TypeError, ValueError):
-                    logger.exception("Could not handle MAX update")
+                _process_update(bot, update, timezone)
             marker = next_marker
     finally:
+        if webhook:
+            webhook.close()
         calendar.close()

@@ -52,7 +52,12 @@ def _docx_root(content: bytes) -> ET.Element:
 
 
 def parse_replacements_all(content: bytes) -> dict[str, list[dict[str, str]]]:
-    root = _docx_root(content)
+    try:
+        root = _docx_root(content)
+    except zipfile.BadZipFile:
+        raise ValueError("Invalid DOCX archive") from None
+    except ET.ParseError:
+        raise ValueError("Invalid DOCX document.xml") from None
     result: dict[str, list[dict[str, str]]] = {}
     for table in root.findall(".//w:tbl", W_NS):
         for row in table.findall("./w:tr", W_NS):

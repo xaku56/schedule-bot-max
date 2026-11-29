@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from .webhook import WEBHOOK_PATH
 
 DEFAULT_SCHEDULE_URL = "https://disk.yandex.ru/d/tF4sAFicQhzBdA"
 DEFAULT_REPLACEMENTS_URL = "https://disk.yandex.ru/d/F_GFm6_Qi9GYAQ"
@@ -46,6 +49,26 @@ def parse_calendar_public_url(value: str) -> str:
     return url
 
 
+def _validate_webhook_url(url: str) -> None:
+    error = f"MAX_WEBHOOK_URL must be https://your-domain{WEBHOOK_PATH} without a port"
+    if any(char.isspace() or char in "\\\"'?#" for char in url):
+        raise ValueError(error)
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        raise ValueError(error) from None
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username is not None
+        or port is not None
+        or parsed.netloc.endswith(":")
+        or parsed.path != WEBHOOK_PATH
+    ):
+        raise ValueError(error)
+
+
 @dataclass(frozen=True)
 class Config:
     token: str = field(repr=False)
@@ -60,6 +83,9 @@ class Config:
     calendar_port: int = 8765
     replacement_check_minutes: int = 10
     autopost_enabled: bool = True
+    webhook_url: str = ""
+    webhook_port: int = 8766
+    webhook_secret: str = field(default="", repr=False)
 
     @property
     def expected_semester(self) -> str:
@@ -87,6 +113,25 @@ class Config:
         calendar_port = int(os.getenv("CALENDAR_PORT", "8765"))
         if not 1 <= calendar_port <= 65535:
             raise ValueError("CALENDAR_PORT must be between 1 and 65535")
+        calendar_url = parse_calendar_public_url(os.getenv("CALENDAR_PUBLIC_URL", ""))
+        webhook_url = os.getenv("MAX_WEBHOOK_URL", "").strip()
+        webhook_secret = os.getenv("MAX_WEBHOOK_SECRET", "").strip()
+        webhook_port = int(os.getenv("MAX_WEBHOOK_PORT", "8766"))
+        if not 1 <= webhook_port <= 65535:
+            raise ValueError("MAX_WEBHOOK_PORT must be between 1 and 65535")
+        if webhook_url:
+            _validate_webhook_url(webhook_url)
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{5,256}", webhook_secret):
+                raise ValueError(
+                    "Set MAX_WEBHOOK_SECRET to 5–256 letters, digits, hyphens or underscores"
+                )
+            if calendar_url and calendar_port == webhook_port:
+                raise ValueError("MAX_WEBHOOK_PORT must differ from CALENDAR_PORT")
+        elif webhook_secret:
+            raise ValueError(
+                "Set MAX_WEBHOOK_URL when MAX_WEBHOOK_SECRET is configured"
+            )
+
         return cls(
             token=token,
             schedule_url=os.getenv("SCHEDULE_YANDEX_URL", DEFAULT_SCHEDULE_URL).strip(),
@@ -100,9 +145,10 @@ class Config:
                 5, int(os.getenv("SCHEDULE_REFRESH_MINUTES", "60"))
             ),
             log_level=os.getenv("LOG_LEVEL", "INFO").strip().upper(),
-            calendar_public_url=parse_calendar_public_url(
-                os.getenv("CALENDAR_PUBLIC_URL", "")
-            ),
+            calendar_public_url=calendar_url,
+            webhook_url=webhook_url,
+            webhook_port=webhook_port,
+            webhook_secret=webhook_secret,
             calendar_port=calendar_port,
             replacement_check_minutes=max(
                 1, int(os.getenv("REPLACEMENT_CHECK_MINUTES", "10"))
