@@ -108,6 +108,7 @@ class MaxBotTests(unittest.TestCase):
         self.schedules = Mock()
         self.schedules.snapshot.return_value = snapshot
         self.replacements = Mock()
+        self.replacements.recent_teachers.return_value = []
         self.replacements.find_for_date.return_value = None
         self.api = Mock()
         self.today = dt.date(2026, 10, 12)
@@ -159,3 +160,42 @@ class MaxBotTests(unittest.TestCase):
         self.api.send.assert_not_called()
         self.bot.handle(message("/today", user_id=8), self.today)
         self.assertIn("Выберите", self.api.send.call_args.args[1])
+
+    def test_explicit_date_and_invalid_date(self):
+        self.bot.handle(message("/group 11 АРХ"), self.today)
+        self.bot.handle(message("/date 31.02.2026"), self.today)
+        self.assertIn("ДД.ММ.ГГГГ", self.api.send.call_args.args[1])
+        self.replacements.find_for_date.assert_not_called()
+        self.bot.handle(message("/date 12.10.2026"), self.today)
+        self.assertIn("Рисунок", self.api.send.call_args.args[1])
+        self.replacements.find_for_date.assert_called_once_with(self.today)
+
+    def test_preview_does_not_replace_saved_selection(self):
+        self.bot.handle(message("/group 11 АРХ"), self.today)
+        self.bot.handle(message("/preview 12.10.2026 teacher Иванов"), self.today)
+        self.assertIn("Преподаватель:", self.api.send.call_args.args[1])
+        self.assertEqual(self.storage.get_binding(7, None)["target_type"], "group")
+
+    def test_week_shows_both_variants_without_replacements(self):
+        self.bot.handle(message("/group 11 АРХ"), self.today)
+        self.bot.handle(message("Неделя"), self.today)
+        self.replacements.find_for_date.assert_not_called()
+        reply = self.api.send.call_args.args[1]
+        self.assertIn("Рисунок", reply)
+        self.assertIn("З: —", reply)
+        self.assertNotIn("Суббота", reply)
+
+    def test_teacher_only_in_replacements_can_be_selected(self):
+        self.replacements.recent_teachers.return_value = ["Петров П. П."]
+        self.bot.handle(message("/teacher Петров"), self.today)
+        self.assertEqual(
+            self.storage.get_binding(7, None)["target_name"], "Петров П. П."
+        )
+
+    def test_ambiguous_preview_suggests_preview_commands(self):
+        self.replacements.recent_teachers.return_value = ["Иванов П. П."]
+        self.bot.handle(message("/preview 12.10.2026 teacher Иванов"), self.today)
+        self.assertIn(
+            "/preview 12.10.2026 teacher Иванов П. П.", self.api.send.call_args.args[1]
+        )
+        self.assertIsNone(self.storage.get_binding(7, None))

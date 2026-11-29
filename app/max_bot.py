@@ -12,17 +12,31 @@ from .max_api import MaxAPI, MaxAPIError
 from .pdf_parser import normalize_group
 from .replacement_service import ReplacementRepository
 from .schedule_calculator import schedule_for_target
-from .schedule_formatter import format_schedule, format_teacher_schedule
-from .schedule_service import ScheduleRepository
+from .schedule_formatter import (
+    format_schedule,
+    format_teacher_schedule,
+    format_teacher_weekday_schedule,
+    format_weekday_schedule,
+)
+from .schedule_service import ScheduleRepository, ScheduleSnapshot, parse_flexible_date
 from .storage import Storage
-from .teacher_schedule import available_teachers, teacher_key
+from .teacher_schedule import available_teachers, teacher_key, teacher_names
 
 logger = logging.getLogger(__name__)
 
-MENU = [["Сегодня", "Завтра"], ["Выбрать группу"], ["Выбрать преподавателя"]]
+MENU = [
+    ["Сегодня", "Завтра"],
+    ["На дату", "Неделя"],
+    ["Другое расписание"],
+    ["Выбрать группу"],
+    ["Выбрать преподавателя"],
+]
 ALIASES = {
     "сегодня": "/today",
     "завтра": "/tomorrow",
+    "на дату": "/date",
+    "неделя": "/week",
+    "другое расписание": "/preview",
     "выбрать группу": "/group",
     "выбрать преподавателя": "/teacher",
 }
@@ -70,12 +84,16 @@ class MaxBot:
             return
         command = parts[0].casefold()
         argument = parts[1] if len(parts) == 2 else ""
-        if command in {"/start", "/menu", "/help"}:
+        if command in {"/start", "/menu", "/help", "/setup"}:
             self._menu(user_id)
         elif command in {"/group", "/teacher"}:
             self._select(user_id, command, argument)
         elif command in {"/today", "/tomorrow"}:
             self._day(user_id, today + dt.timedelta(days=int(command == "/tomorrow")))
+        elif command in {"/date", "/preview"}:
+            self._show_date(user_id, command, argument)
+        elif command == "/week":
+            self._week(user_id, today)
 
     def _menu(self, user_id: int) -> None:
         binding = self.storage.get_binding(user_id, None)
@@ -88,68 +106,144 @@ class MaxBot:
 
     def _select(self, user_id: int, command: str, argument: str) -> None:
         snapshot = self.schedules.snapshot()
-        if command == "/group":
+        if target := self._target(
+            user_id, command.removeprefix("/"), argument, snapshot, command
+        ):
+            target_type, target_name = target
+            self.storage.set_binding(user_id, None, target_name, target_type)
+            self._menu(user_id)
+
+    def _target(
+        self,
+        user_id: int,
+        kind: str,
+        argument: str,
+        snapshot: ScheduleSnapshot,
+        command: str,
+    ) -> tuple[str, str] | None:
+        if kind == "group":
             groups = snapshot.groups()
             group = normalize_group(argument)
-            if group not in groups:
-                intro = "Группа не найдена.\n" if argument else ""
-                example = f"/group {groups[0].upper()}" if groups else "/group 11 АРХ"
+            if group in groups:
+                return kind, group
+            intro = "Группа не найдена.\n" if argument else ""
+            example = groups[0].upper() if groups else "11 АРХ"
+            self.api.send(
+                user_id,
+                f"{intro}Отправьте команду с названием группы, например {command} {example}.\n\n"
+                + ", ".join(group.upper() for group in groups),
+            )
+            return None
+
+        key = teacher_key(argument)
+        if not key:
+            self.api.send(user_id, f"Отправьте {command} и фамилию преподавателя.")
+            return None
+        names = {teacher_key(name): name for name in available_teachers(snapshot)}
+        if key in names:
+            return kind, names[key]
+        try:
+            for value in self.replacements.recent_teachers():
+                for name in teacher_names(value):
+                    names.setdefault(teacher_key(name), name)
+        except (OSError, http.client.HTTPException, ValueError, RuntimeError):
+            logger.exception("Could not list teachers from replacements")
+        if key in names:
+            return kind, names[key]
+        matches = sorted(
+            name for candidate, name in names.items() if candidate.startswith(key)
+        )
+        if len(matches) == 1:
+            return kind, matches[0]
+        text = "Преподаватель не найден."
+        if matches:
+            text = "Уточните фамилию и инициалы:\n" + "\n".join(
+                f"{command} {name}" for name in matches[:10]
+            )
+        self.api.send(user_id, text)
+        return None
+
+    def _show_date(self, user_id: int, command: str, argument: str) -> None:
+        if command == "/preview":
+            parts = argument.split(maxsplit=2)
+            if len(parts) != 3 or parts[1].casefold() not in {"group", "teacher"}:
                 self.api.send(
                     user_id,
-                    f"{intro}Отправьте команду с названием группы, например {example}.\n\n"
-                    + ", ".join(group.upper() for group in groups),
+                    "Введите /preview ДД.ММ.ГГГГ group НАЗВАНИЕ или "
+                    "/preview ДД.ММ.ГГГГ teacher ФАМИЛИЯ.",
                 )
                 return
-            target_type, target_name = "group", group
+            raw_date, kind, name = parts
         else:
-            key = teacher_key(argument)
-            if not key:
-                self.api.send(user_id, "Отправьте /teacher и фамилию преподавателя.")
-                return
-            teachers = available_teachers(snapshot)
-            exact = [name for name in teachers if teacher_key(name) == key]
-            matches = exact or [
-                name for name in teachers if teacher_key(name).startswith(key)
-            ]
-            if len(matches) != 1:
-                text = "Преподаватель не найден."
-                if matches:
-                    text = "Уточните фамилию и инициалы:\n" + "\n".join(
-                        f"/teacher {name}" for name in matches[:10]
-                    )
-                self.api.send(user_id, text)
-                return
-            target_type, target_name = "teacher", matches[0]
-        self.storage.set_binding(user_id, None, target_name, target_type)
-        self._menu(user_id)
+            raw_date = argument
+
+        try:
+            date = parse_flexible_date(raw_date)
+        except ValueError:
+            self.api.send(
+                user_id, f"Укажите дату в формате ДД.ММ.ГГГГ после {command}."
+            )
+            return
+        if command == "/date":
+            self._day(user_id, date)
+            return
+        snapshot = self.schedules.snapshot()
+        kind = kind.casefold()
+        prefix = f"/preview {raw_date} {kind}"
+        if target := self._target(user_id, kind, name, snapshot, prefix):
+            self._send_day(user_id, date, *target, snapshot)
 
     def _day(self, user_id: int, date: dt.date) -> None:
         binding = self.storage.get_binding(user_id, None)
         if not binding:
             self._menu(user_id)
             return
-        target_type = binding["target_type"]
+        self._send_day(
+            user_id,
+            date,
+            binding["target_type"],
+            binding["target_name"],
+            self.schedules.snapshot(),
+        )
+
+    def _missing_target(self, user_id: int) -> None:
+        self.api.send(
+            user_id,
+            "Расписание изменилось. Выберите группу или преподавателя снова.",
+            buttons=MENU,
+        )
+
+    def _send_day(
+        self,
+        user_id: int,
+        date: dt.date,
+        target_type: str,
+        target_name: str,
+        snapshot: ScheduleSnapshot,
+    ) -> None:
         try:
             item = self.replacements.find_for_date(date)
             replacements = (
                 self.replacements.replacements_for_item(item) if item else None
             )
             schedule = schedule_for_target(
-                self.schedules.snapshot(),
+                snapshot,
                 target_type,
-                binding["target_name"],
+                target_name,
                 date,
                 self.numerator_week_start,
                 replacements,
             )
         except KeyError:
-            self.api.send(
-                user_id,
-                "Расписание изменилось. Выберите группу или преподавателя снова.",
-                buttons=MENU,
-            )
+            self._missing_target(user_id)
             return
-        except (OSError, http.client.HTTPException, ValueError, RuntimeError):
+        except (
+            OSError,
+            http.client.HTTPException,
+            ValueError,
+            RuntimeError,
+            OverflowError,
+        ):
             logger.exception("Could not calculate schedule")
             self.api.send(user_id, "Не удалось получить расписание. Попробуйте позже.")
             return
@@ -162,6 +256,44 @@ class MaxBot:
             format_teacher_schedule if target_type == "teacher" else format_schedule
         )
         self.api.send(user_id, formatter(schedule, note), formatted=True)
+
+    def _week(self, user_id: int, today: dt.date) -> None:
+        binding = self.storage.get_binding(user_id, None)
+        if not binding:
+            self._menu(user_id)
+            return
+        snapshot = self.schedules.snapshot()
+        kind, name = binding["target_type"], binding["target_name"]
+        formatter = (
+            format_teacher_weekday_schedule
+            if kind == "teacher"
+            else format_weekday_schedule
+        )
+        monday = today - dt.timedelta(days=today.weekday())
+        days = []
+        try:
+            for offset in range(6):
+                date = monday + dt.timedelta(days=offset)
+                variants = [
+                    schedule_for_target(
+                        snapshot, kind, name, target_date, self.numerator_week_start
+                    )
+                    for target_date in (date, date + dt.timedelta(days=7))
+                ]
+                pairs = {day["week_type"]: day["pairs"] for day in variants}
+                if offset < 5 or any(pairs.values()):
+                    days.append(
+                        formatter(
+                            name,
+                            variants[0]["weekday"],
+                            pairs["числитель"],
+                            pairs["знаменатель"],
+                        )
+                    )
+        except KeyError:
+            self._missing_target(user_id)
+            return
+        self.api.send(user_id, "\n\n".join(days), formatted=True)
 
 
 def run(config: Config) -> None:
