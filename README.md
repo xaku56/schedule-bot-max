@@ -51,6 +51,49 @@ Copy-Item .env.example .env
 Пункт «Календарь» выдаёт персональную ссылку `.ics` на выбранное расписание. При запросе из группы бот отправляет ссылку в личный диалог, который пользователь уже открыл с ботом. Добавьте адрес в календарное приложение как подписку по URL. В меню доступны полный и короткий форматы и отзыв личных ссылок.
 
 
+## Подготовка Debian 13 без токена
+
+Штатный Python 3.13 подходит проекту. Установите Git и модуль виртуальных окружений:
+
+```sh
+sudo apt update
+sudo apt install git python3-venv
+```
+
+Разместите копию репозитория в `/opt/schedule-bot-max`. Для приватного репозитория подойдёт SSH deploy key с доступом на чтение. Выполните из каталога проекта под пользователем, которому принадлежит копия:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python main.py --help
+```
+
+Для службы создайте системного пользователя schedule-bot-max с одноимённой группой. При первой установке скопируйте `.env.example` в `.env`. Дайте пользователю службы доступ на чтение конфигурации и установите на `.env` права `0600`. Укажите `DATA_DIR=/var/lib/schedule-bot-max`. Параметры `MAX_BOT_TOKEN`, `MAX_WEBHOOK_URL`, `MAX_WEBHOOK_SECRET` и `CALENDAR_PUBLIC_URL` пока оставьте пустыми.
+
+Сохраните следующий unit в `/etc/systemd/system/schedule-bot-max.service`.
+
+```ini
+[Unit]
+Description=MAX schedule bot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=schedule-bot-max
+WorkingDirectory=/opt/schedule-bot-max
+ExecStart=/opt/schedule-bot-max/.venv/bin/python /opt/schedule-bot-max/main.py
+StateDirectory=schedule-bot-max
+StateDirectoryMode=0700
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Выполните `sudo systemctl daemon-reload`. Когда получите токен, заполните `MAX_BOT_TOKEN` и запустите службу командой `sudo systemctl enable --now schedule-bot-max`. Проверяйте журнал через `sudo journalctl -u schedule-bot-max -n 50`. Для первой проверки через long polling достаточно токена. Публичный адрес понадобится при настройке вебхука и календаря.
+
+
 ## Вебхук для постоянной работы
 
 1. Укажите в `.env` `MAX_WEBHOOK_URL=https://bot.example.org/max/webhook` и случайный `MAX_WEBHOOK_SECRET`, например 64 шестнадцатеричных символа. Локальный порт по умолчанию — `8766`. Храните токен и секрет в окружении или локальном `.env`.
@@ -58,9 +101,6 @@ Copy-Item .env.example .env
 
    ```caddyfile
    bot.example.org {
-       @privateRoutes path /max/webhook /calendar/*
-       log_skip @privateRoutes
-
        handle /max/webhook {
            reverse_proxy 127.0.0.1:8766
        }
@@ -71,7 +111,9 @@ Copy-Item .env.example .env
    }
    ```
 
-3. Запустите `python main.py` из каталога проекта. После появления в журнале строки `MAX webhook listening` один раз выполните в том же окружении `python main.py --register-webhook`. Бот запишет входящие события в SQLite до подтверждения доставки и будет обрабатывать их по очереди.
+   Оставьте access-логи этого хоста выключенными. Путь `/calendar/*` содержит токены подписок, а входящий запрос вебхука содержит секрет в заголовке. В Caddy 2.6 из Debian 13 директива исключения из access-логов называется `skip_log`, начиная с Caddy 2.8 используется `log_skip`. В примере выше access-логи для хоста не включаются, поэтому исключения не нужны.
+
+3. Перезапустите службу командой `sudo systemctl restart schedule-bot-max`. После появления в журнале строки `MAX webhook listening` выполните из каталога проекта `sudo -u schedule-bot-max .venv/bin/python main.py --register-webhook` один раз. Бот запишет входящие события в SQLite до подтверждения доставки и будет обрабатывать их по очереди.
 4. Откройте личный чат с ботом и выполните `/start`. Если захотите вернуться к long polling на том же токене, сначала [удалите подписку на вебхук](https://dev.max.ru/docs-api/methods/DELETE/subscriptions/), затем очистите URL и секрет в настройках.
 
 Подробности портов и сертификатов приведены в [требованиях МАКС к вебхуку](https://dev.max.ru/docs-api/methods/POST/subscriptions). Для исходящих запросов добавьте сертификат Минцифры в доверенное хранилище, которое использует Python. [Требования к исходящим запросам](https://dev.max.ru/docs-api/changelog-api/).
