@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from .autopost import AutopostService
 from .calendar_service import CalendarService
 from .config import Config
-from .max_api import CallbackButton, MaxAPI, MaxAPIError
+from .max_api import CallbackButton, MaxAPI, MaxAPIError, message_pages
 from .pdf_parser import normalize_group
 from .replacement_service import ReplacementRepository
 from .schedule_calculator import schedule_for_target
@@ -63,11 +63,13 @@ ALIASES = {
 }
 
 
-@dataclass(frozen=True)
+@dataclass
 class Conversation:
     chat_id: int
     user_id: int
     group: bool = False
+    callback_id: str | None = None
+    page: int = 0
 
     @property
     def scope(self) -> int | None:
@@ -130,29 +132,53 @@ class MaxBot:
             or not isinstance(text, str)
         ):
             return
-        if callback_id is not None:
-            try:
-                self.api.answer_callback(callback_id)
-            except (OSError, http.client.HTTPException, MaxAPIError, ValueError):
-                logger.warning("Could not acknowledge a MAX button press")
         recipient = message.get("recipient")
-        if not isinstance(recipient, dict):
-            return
-        chat_type = recipient.get("chat_type")
-        if chat_type not in {"dialog", "chat"}:
-            return
-        chat_id = recipient.get("chat_id") if chat_type == "chat" else user_id
-        if type(chat_id) is not int:
-            return
-        chat = Conversation(chat_id, user_id, group=chat_type == "chat")
-        text = text.strip()
-        if (chat.group or callback_id is not None) and not text.startswith("/"):
+        chat_type = recipient.get("chat_type") if isinstance(recipient, dict) else None
+        group = chat_type == "chat"
+        chat_id = recipient.get("chat_id") if group else user_id
+        chat = Conversation(chat_id, user_id, group, callback_id)
+        try:
+            if chat_type in {"dialog", "chat"} and type(chat_id) is int:
+                self._dispatch(chat, text.strip(), today)
+        finally:
+            self._acknowledge(chat)
+
+    def _acknowledge(self, chat: Conversation) -> None:
+        if chat.callback_id is not None:
+            try:
+                self.api.answer_callback(chat.callback_id)
+            except (
+                OSError,
+                http.client.HTTPException,
+                MaxAPIError,
+                ValueError,
+                TypeError,
+            ):
+                logger.warning("Could not acknowledge a MAX button press")
+            chat.callback_id = None
+
+    def _dispatch(self, chat: Conversation, text: str, today: dt.date) -> None:
+        if (chat.group or chat.callback_id is not None) and not text.startswith("/"):
             return
         parts = ALIASES.get(text.casefold(), text).split(maxsplit=1)
         if not parts:
             return
         command = parts[0].casefold()
         argument = parts[1] if len(parts) == 2 else ""
+        if command == "/page":
+            page, _, action = argument.partition(" ")
+            inner = action.split(maxsplit=1)
+            if (
+                chat.callback_id is not None
+                and len(page) <= 6
+                and page.isascii()
+                and page.isdecimal()
+                and inner
+                and inner[0].casefold() in {"/preview", "/week"}
+            ):
+                chat.page = int(page)
+                self._dispatch(chat, action, today)
+            return
         if command in {"/start", "/menu", "/help", "/setup"}:
             self._menu(chat)
         elif command in {"/group", "/teacher"}:
@@ -202,6 +228,8 @@ class MaxBot:
         *,
         buttons: list[list[str | CallbackButton]] | None = None,
         formatted: bool = False,
+        disable_link_preview: bool = False,
+        page_action: str = "",
     ) -> None:
         keyboard = (
             [
@@ -216,8 +244,35 @@ class MaxBot:
             if buttons
             else None
         )
+        if chat.callback_id is not None:
+            pages, formatted = message_pages(text, formatted)
+            page = min(chat.page, len(pages) - 1)
+            text = pages[page]
+            if len(pages) > 1:
+                navigation = [
+                    CallbackButton(label, f"/page {index} {page_action}")
+                    for label, index in (("Назад", page - 1), ("Далее", page + 1))
+                    if 0 <= index < len(pages)
+                ]
+                keyboard = [navigation, *(keyboard or [])]
+            self.api.answer_callback(
+                chat.callback_id,
+                text=text,
+                buttons=keyboard,
+                formatted=formatted,
+                disable_link_preview=disable_link_preview,
+            )
+            chat.callback_id = None
+            return
+        self._acknowledge(chat)
+        options = {"disable_link_preview": True} if disable_link_preview else {}
         self.api.send(
-            chat.chat_id, text, buttons=keyboard, formatted=formatted, group=chat.group
+            chat.chat_id,
+            text,
+            buttons=keyboard,
+            formatted=formatted,
+            group=chat.group,
+            **options,
         )
 
     def _menu(self, chat: Conversation) -> None:
@@ -532,6 +587,7 @@ class MaxBot:
             formatter(schedule, note),
             buttons=[[CallbackButton("Другая дата", date_action)], ["Меню"]],
             formatted=True,
+            page_action=f"/preview {date:%d.%m.%Y} {target_type} {target_name}",
         )
 
     def _week(self, chat: Conversation, today: dt.date) -> None:
@@ -570,7 +626,13 @@ class MaxBot:
         except KeyError:
             self._missing_target(chat)
             return
-        self._send(chat, "\n\n".join(days), buttons=[["Меню"]], formatted=True)
+        self._send(
+            chat,
+            "\n\n".join(days),
+            buttons=[["Меню"]],
+            formatted=True,
+            page_action="/week",
+        )
 
     def _calendar(self, chat: Conversation, action: str) -> None:
         if not self.calendar_public_url:
@@ -586,24 +648,30 @@ class MaxBot:
                 )
                 return
             url = f"{self.calendar_public_url}/calendar/{subscription['token']}.ics"
-            try:
-                self.api.send(
-                    chat.user_id,
-                    f"Подписка на расписание «{subscription['target_name']}»\n{url}\n\n"
-                    "Добавьте адрес как подписку в календарном приложении. "
-                    "Ссылка закреплена за этим выбором и даёт доступ к расписанию.",
+            text = (
+                f"Подписка на расписание «{subscription['target_name']}»\n{url}\n\n"
+                "Добавьте адрес как подписку в календарном приложении. "
+                "Ссылка закреплена за этим выбором и даёт доступ к расписанию."
+            )
+            if not chat.group:
+                self._send(
+                    chat,
+                    text,
+                    buttons=[["Календарь"], ["Меню"]],
                     disable_link_preview=True,
                 )
+                return
+            try:
+                self.api.send(chat.user_id, text, disable_link_preview=True)
             except MaxAPIError as error:
-                if not chat.group or error.status not in {403, 404}:
+                if error.status not in {403, 404}:
                     raise
                 self._send(
                     chat,
                     "Откройте личный чат с ботом, нажмите «Старт» и повторите запрос.",
                 )
                 return
-            if chat.group:
-                self._send(chat, "Отправил ссылку в личный чат.", buttons=[["Меню"]])
+            self._send(chat, "Отправил ссылку в личный чат.", buttons=[["Меню"]])
         elif action in {"short", "full"}:
             self.storage.set_calendar_format(chat.user_id, action)
             label = "Короткий" if action == "short" else "Полный"

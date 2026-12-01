@@ -106,6 +106,40 @@ class MaxAPITests(unittest.TestCase):
         self.assertEqual(answer.args, ("POST", "/answers?callback_id=press.1"))
 
     @patch("app.max_api.http.client.HTTPSConnection")
+    def test_callback_edit_replaces_text_keyboard_and_html(self, connection_type):
+        connection = connection_type.return_value
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.read.return_value = b'{"success": true}'
+        api = MaxAPI("test-token")
+
+        api.answer_callback(
+            "press.1",
+            text="<b>Расписание</b>",
+            buttons=[[CallbackButton("Меню", "/menu")]],
+            formatted=True,
+            disable_link_preview=True,
+        )
+        api.answer_callback("press.2", text="Готово")
+
+        edit, edit_without_keyboard = connection.request.call_args_list
+        self.assertEqual(
+            edit.args,
+            ("POST", "/answers?callback_id=press.1&disable_link_preview=true"),
+        )
+        edited = json.loads(edit.kwargs["body"])["message"]
+        self.assertEqual(edited["text"], "<b>Расписание</b>")
+        self.assertEqual(edited["format"], "html")
+        self.assertEqual(
+            edited["attachments"][0]["payload"]["buttons"],
+            [[{"type": "callback", "text": "Меню", "payload": "/menu"}]],
+        )
+        self.assertEqual(
+            json.loads(edit_without_keyboard.kwargs["body"])["message"]["attachments"],
+            [],
+        )
+
+    @patch("app.max_api.http.client.HTTPSConnection")
     def test_rejects_invalid_update_page(self, connection_type):
         response = connection_type.return_value.getresponse.return_value
         response.status = 200
@@ -174,10 +208,13 @@ class MaxBotTests(unittest.TestCase):
     def menu_button(self, label):
         return next(
             button
-            for row in self.api.send.call_args.kwargs["buttons"]
+            for row in self.menu_reply().kwargs["buttons"]
             for button in row
             if button.text == label
         )
+
+    def menu_reply(self):
+        return self.api.answer_callback.call_args or self.api.send.call_args
 
     def click(self, label, **chat):
         self.bot.handle(callback(self.menu_button(label).payload, **chat), self.today)
@@ -197,7 +234,9 @@ class MaxBotTests(unittest.TestCase):
         self.click("11 АРХ", **chat)
         self.assertEqual(self.storage.get_binding(-90, 1)["target_name"], "11 арх")
         self.assertIsNone(self.storage.get_binding(7, None))
-        self.api.answer_callback.assert_called_with("press.1")
+        self.assertEqual(self.api.answer_callback.call_count, 3)
+        self.assertEqual(self.api.send.call_count, 1)
+        self.assertIn("11 арх", self.menu_reply().kwargs["text"])
 
     def test_teacher_button_selects_a_teacher_from_a_later_page(self):
         self.replacements.recent_teachers.return_value = [
@@ -218,7 +257,7 @@ class MaxBotTests(unittest.TestCase):
         self.click("Преподаватель")
         self.click("Иванов И. И.")
         self.click("Пн 12.10")
-        reply = self.api.send.call_args.args[1]
+        reply = self.menu_reply().kwargs["text"]
         self.assertIn("Преподаватель:", reply)
         self.assertIn("Рисунок", reply)
         self.assertEqual(self.storage.get_binding(7, None)["target_type"], "group")
@@ -228,7 +267,7 @@ class MaxBotTests(unittest.TestCase):
         self.click("На дату")
         self.storage.set_binding(7, None, "Иванов И. И.", "teacher")
         self.click("Пн 12.10")
-        reply = self.api.send.call_args.args[1]
+        reply = self.menu_reply().kwargs["text"]
         self.assertIn("Группа:", reply)
         self.assertIn("Рисунок", reply)
         self.assertEqual(self.storage.get_binding(7, None)["target_type"], "teacher")
@@ -243,7 +282,48 @@ class MaxBotTests(unittest.TestCase):
         self.bot.handle(callback(old_button.payload, **chat), self.today)
 
         self.assertEqual(self.storage.autopost_bindings(), [])
-        self.assertIn("Расписание изменилось", self.api.send.call_args.args[1])
+        self.assertIn("Расписание изменилось", self.menu_reply().kwargs["text"])
+
+    def test_group_calendar_button_edits_menu_without_exposing_personal_link(self):
+        self.bot.calendar_public_url = "https://bot.example.org"
+        chat = {"chat_type": "chat", "chat_id": -90}
+        self.bot.handle(message("/group 11 АРХ", **chat), self.today)
+        self.click("Календарь", **chat)
+        self.api.send.reset_mock()
+
+        self.click("Получить ссылку", **chat)
+
+        self.api.send.assert_called_once()
+        self.assertEqual(self.api.send.call_args.args[0], 7)
+        self.assertIn("/calendar/", self.api.send.call_args.args[1])
+        self.assertIn("личный чат", self.menu_reply().kwargs["text"])
+        self.assertNotIn("/calendar/", self.menu_reply().kwargs["text"])
+
+    def test_private_calendar_button_edits_menu_and_disables_link_preview(self):
+        self.bot.calendar_public_url = "https://bot.example.org"
+        self.bot.handle(message("/group 11 АРХ"), self.today)
+        self.click("Календарь")
+        self.api.send.reset_mock()
+
+        self.click("Получить ссылку")
+
+        self.api.send.assert_not_called()
+        self.assertIn("/calendar/", self.menu_reply().kwargs["text"])
+        self.assertTrue(self.menu_reply().kwargs["disable_link_preview"])
+
+    def test_long_schedule_uses_pages_in_the_same_message(self):
+        self.bot.handle(message("/group 11 АРХ"), self.today)
+        self.api.send.reset_mock()
+        long_text = "<b>" + "а" * 3900 + "</b>\n" + "б" * 150
+        with patch("app.max_bot.format_schedule", return_value=long_text):
+            self.bot.handle(callback("/today"), self.today)
+            self.assertEqual(self.menu_reply().kwargs["text"], "а" * 3900)
+            self.click("Далее")
+            self.assertEqual(self.menu_reply().kwargs["text"], "б" * 150)
+            self.click("Назад")
+            self.assertEqual(self.menu_reply().kwargs["text"], "а" * 3900)
+
+        self.api.send.assert_not_called()
 
     def test_group_selection_persists_and_applies_replacement(self):
         self.bot.handle(message("/group 11АРХ"), self.today)

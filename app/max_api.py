@@ -21,6 +21,24 @@ class CallbackButton:
     payload: str
 
 
+def message_pages(text: str, formatted: bool) -> tuple[list[str], bool]:
+    if len(text) <= MAX_MESSAGE_LENGTH:
+        return [text], formatted
+    if formatted:
+        text = html.unescape(re.sub(r"</?[bi]>", "", text))
+    pages = []
+    while len(text) > MAX_MESSAGE_LENGTH:
+        end = text.rfind("\n", 0, MAX_MESSAGE_LENGTH + 1)
+        if end <= 0:
+            end = MAX_MESSAGE_LENGTH
+        chunk, text = text[:end].rstrip(), text[end:].lstrip("\n")
+        if chunk:
+            pages.append(chunk)
+    if text or not pages:
+        pages.append(text)
+    return pages, False
+
+
 class MaxAPIError(RuntimeError):
     def __init__(self, status: int):
         message = (
@@ -103,8 +121,24 @@ class MaxAPI:
             },
         )
 
-    def answer_callback(self, callback_id: str) -> None:
-        self._request("POST", "/answers", {"callback_id": callback_id}, {})
+    def answer_callback(
+        self,
+        callback_id: str,
+        *,
+        text: str | None = None,
+        buttons: list[list[CallbackButton | str]] | None = None,
+        formatted: bool = False,
+        disable_link_preview: bool = False,
+    ) -> None:
+        query = {"callback_id": callback_id}
+        if disable_link_preview:
+            query["disable_link_preview"] = "true"
+        body = {}
+        if text is not None:
+            message = self._message_body(text, buttons, formatted)
+            message.setdefault("attachments", [])
+            body["message"] = message
+        self._request("POST", "/answers", query, body)
 
     def _send_chunk(self, peer: tuple[str, int], query: dict, body: dict) -> None:
         for attempt in range(4):
@@ -146,18 +180,17 @@ class MaxAPI:
         query = {address: user_id}
         if disable_link_preview:
             query["disable_link_preview"] = "true"
-        if len(text) > MAX_MESSAGE_LENGTH:
-            if formatted:
-                text = html.unescape(re.sub(r"</?[bi]>", "", text))
-                formatted = False
-            while len(text) > MAX_MESSAGE_LENGTH:
-                end = text.rfind("\n", 0, MAX_MESSAGE_LENGTH + 1)
-                if end <= 0:
-                    end = MAX_MESSAGE_LENGTH
-                chunk, text = text[:end].rstrip(), text[end:].lstrip("\n")
-                if chunk:
-                    self._send_chunk(peer, query, {"text": chunk})
+        pages, formatted = message_pages(text, formatted)
+        for page in pages[:-1]:
+            self._send_chunk(peer, query, {"text": page})
+        text = pages[-1]
+        if text or buttons:
+            self._send_chunk(peer, query, self._message_body(text, buttons, formatted))
 
+    @staticmethod
+    def _message_body(
+        text: str, buttons: list[list[CallbackButton | str]] | None, formatted: bool
+    ) -> dict[str, Any]:
         body: dict[str, Any] = {"text": text}
         if formatted:
             body["format"] = "html"
@@ -182,5 +215,4 @@ class MaxAPI:
                     },
                 }
             ]
-        if text or buttons:
-            self._send_chunk(peer, query, body)
+        return body
