@@ -77,7 +77,7 @@ class MaxTransportTests(unittest.TestCase):
             {
                 "url": WEBHOOK_URL,
                 "secret": SECRET,
-                "update_types": ["bot_started", "message_created"],
+                "update_types": ["bot_started", "message_created", "message_callback"],
             },
         )
         with self.assertRaises(MaxAPIError):

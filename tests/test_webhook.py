@@ -80,9 +80,36 @@ class WebhookTests(unittest.TestCase):
 
     def test_unsupported_event_is_acknowledged_without_enqueueing(self):
         webhook = self.start_webhook()
-        payload = b'{"update_type":"message_callback","timestamp":123}'
+        payload = b'{"update_type":"message_edited","timestamp":123}'
         self.assertEqual(self.post(webhook, payload), HTTPStatus.OK)
         self.assertIsNone(webhook.receive(timeout=0))
+
+    def test_callback_is_queued_and_deduplicated_by_button_press(self):
+        webhook = self.start_webhook()
+        event = {
+            "update_type": "message_callback",
+            "callback": {
+                "callback_id": "press.1",
+                "payload": "/group",
+                "user": {"user_id": 7, "is_bot": False},
+            },
+            "message": {
+                "body": {"mid": "menu.1"},
+                "recipient": {"chat_type": "chat", "chat_id": -90},
+            },
+        }
+        for timestamp in (1, 2):
+            payload = json.dumps({**event, "timestamp": timestamp})
+            self.assertEqual(self.post(webhook, payload), HTTPStatus.OK)
+        first_id, first = webhook.receive(timeout=0)
+        self.assertEqual(first["callback"]["payload"], "/group")
+        webhook.complete(first_id)
+        self.assertIsNone(webhook.receive(timeout=0))
+
+        event["callback"]["callback_id"] = "press.2"
+        self.assertEqual(self.post(webhook, json.dumps(event)), HTTPStatus.OK)
+        second_id, _ = webhook.receive(timeout=0)
+        self.assertNotEqual(first_id, second_id)
 
     def test_acknowledged_event_survives_restart_and_retries_deduplicate_by_mid(self):
         webhook = self.start_webhook()

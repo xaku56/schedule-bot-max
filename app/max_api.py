@@ -5,13 +5,20 @@ import http.client
 import json
 import re
 import time
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
 
 API_HOST = "platform-api2.max.ru"
 MAX_RESPONSE_BYTES = 8 * 1024 * 1024
 MAX_MESSAGE_LENGTH = 4000
-UPDATE_TYPES = ("bot_started", "message_created")
+UPDATE_TYPES = ("bot_started", "message_created", "message_callback")
+
+
+@dataclass(frozen=True)
+class CallbackButton:
+    text: str
+    payload: str
 
 
 class MaxAPIError(RuntimeError):
@@ -96,6 +103,9 @@ class MaxAPI:
             },
         )
 
+    def answer_callback(self, callback_id: str) -> None:
+        self._request("POST", "/answers", {"callback_id": callback_id}, {})
+
     def _send_chunk(self, peer: tuple[str, int], query: dict, body: dict) -> None:
         for attempt in range(4):
             now = time.monotonic()
@@ -126,7 +136,7 @@ class MaxAPI:
         user_id: int,
         text: str,
         *,
-        buttons: list[list[str]] | None = None,
+        buttons: list[list[CallbackButton | str]] | None = None,
         formatted: bool = False,
         group: bool = False,
         disable_link_preview: bool = False,
@@ -157,7 +167,16 @@ class MaxAPI:
                     "type": "inline_keyboard",
                     "payload": {
                         "buttons": [
-                            [{"type": "message", "text": label} for label in row]
+                            [
+                                {
+                                    "type": "callback",
+                                    "text": button.text,
+                                    "payload": button.payload,
+                                }
+                                if isinstance(button, CallbackButton)
+                                else {"type": "message", "text": button}
+                                for button in row
+                            ]
                             for row in buttons
                         ]
                     },

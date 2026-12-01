@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 from .autopost import AutopostService
 from .calendar_service import CalendarService
 from .config import Config
-from .max_api import MaxAPI, MaxAPIError
+from .max_api import CallbackButton, MaxAPI, MaxAPIError
 from .pdf_parser import normalize_group
 from .replacement_service import ReplacementRepository
 from .schedule_calculator import schedule_for_target
@@ -30,15 +30,7 @@ logger = logging.getLogger(__name__)
 
 COMMANDS = {
     "start": "Главное меню",
-    "group": "Список групп или выбор группы",
-    "teacher": "Поиск и выбор преподавателя",
-    "today": "Расписание на сегодня",
-    "tomorrow": "Расписание на завтра",
-    "date": "Расписание на указанную дату",
-    "week": "Неделя: числитель и знаменатель",
-    "preview": "Разово посмотреть другое расписание",
-    "calendar": "Личная ссылка календаря",
-    "autopost": "Управление автоотправкой",
+    "menu": "Открыть меню расписания",
 }
 
 
@@ -51,6 +43,7 @@ MENU = [
     ["Календарь", "Автоотправка"],
 ]
 ALIASES = {
+    "меню": "/menu",
     "сегодня": "/today",
     "завтра": "/tomorrow",
     "на дату": "/date",
@@ -109,28 +102,51 @@ class MaxBot:
             if type(user.get("user_id")) is int and not user.get("is_bot"):
                 self._menu(Conversation(user["user_id"], user["user_id"]))
             return
-        if update_type != "message_created":
+        if update_type not in {"message_created", "message_callback"}:
             return
-        message = update.get("message") or {}
-        recipient = message.get("recipient") or {}
-        chat_type = recipient.get("chat_type")
-        if chat_type not in {"dialog", "chat"}:
+        message = update.get("message")
+        if not isinstance(message, dict):
+            message = {}
+        callback_id = None
+        if update_type == "message_callback":
+            callback = update.get("callback")
+            if not isinstance(callback, dict):
+                return
+            sender = callback.get("user")
+            text = callback.get("payload")
+            callback_id = callback.get("callback_id")
+            if not isinstance(callback_id, str) or not callback_id.strip():
+                return
+        else:
+            sender = message.get("sender")
+            body = message.get("body")
+            text = body.get("text") if isinstance(body, dict) else None
+        if not isinstance(sender, dict):
             return
-        sender = message.get("sender") or {}
         user_id = sender.get("user_id")
-        text = (message.get("body") or {}).get("text")
         if (
             type(user_id) is not int
             or sender.get("is_bot")
             or not isinstance(text, str)
         ):
             return
+        if callback_id is not None:
+            try:
+                self.api.answer_callback(callback_id)
+            except (OSError, http.client.HTTPException, MaxAPIError, ValueError):
+                logger.warning("Could not acknowledge a MAX button press")
+        recipient = message.get("recipient")
+        if not isinstance(recipient, dict):
+            return
+        chat_type = recipient.get("chat_type")
+        if chat_type not in {"dialog", "chat"}:
+            return
         chat_id = recipient.get("chat_id") if chat_type == "chat" else user_id
         if type(chat_id) is not int:
             return
         chat = Conversation(chat_id, user_id, group=chat_type == "chat")
         text = text.strip()
-        if chat.group and not text.startswith("/"):
+        if (chat.group or callback_id is not None) and not text.startswith("/"):
             return
         parts = ALIASES.get(text.casefold(), text).split(maxsplit=1)
         if not parts:
@@ -141,29 +157,67 @@ class MaxBot:
             self._menu(chat)
         elif command in {"/group", "/teacher"}:
             self._select(chat, command, argument)
+        elif command == "/pick":
+            self._pick(chat, today, argument)
         elif command in {"/today", "/tomorrow"}:
             self._day(chat, today + dt.timedelta(days=int(command == "/tomorrow")))
         elif command in {"/date", "/preview"}:
-            self._show_date(chat, command, argument)
+            if argument:
+                self._show_date(chat, command, argument)
+            elif command == "/date":
+                self._date_picker(chat, today)
+            else:
+                self._send(
+                    chat,
+                    "Чьё расписание посмотреть?",
+                    buttons=[
+                        [
+                            CallbackButton("Группа", "/pick preview courses"),
+                            CallbackButton("Преподаватель", "/pick preview teachers"),
+                        ],
+                        ["Меню"],
+                    ],
+                )
+        elif command == "/dates":
+            parts = argument.split(maxsplit=2)
+            if len(parts) == 1 or (
+                len(parts) == 3 and parts[1] in {"group", "teacher"}
+            ):
+                try:
+                    date = parse_flexible_date(parts[0])
+                except ValueError:
+                    return
+                self._date_picker(chat, date, " ".join(parts[1:]))
         elif command == "/week":
             self._week(chat, today)
         elif command == "/calendar":
             self._calendar(chat, argument.casefold())
         elif command == "/autopost":
-            self._autopost(chat, argument.casefold())
+            self._autopost(chat, argument)
 
     def _send(
         self,
         chat: Conversation,
         text: str,
         *,
-        buttons: list[list[str]] | None = None,
+        buttons: list[list[str | CallbackButton]] | None = None,
         formatted: bool = False,
     ) -> None:
-        if chat.group and buttons:
-            buttons = [[ALIASES[label.casefold()] for label in row] for row in buttons]
+        keyboard = (
+            [
+                [
+                    CallbackButton(button, ALIASES[button.casefold()])
+                    if isinstance(button, str)
+                    else button
+                    for button in row
+                ]
+                for row in buttons
+            ]
+            if buttons
+            else None
+        )
         self.api.send(
-            chat.chat_id, text, buttons=buttons, formatted=formatted, group=chat.group
+            chat.chat_id, text, buttons=keyboard, formatted=formatted, group=chat.group
         )
 
     def _menu(self, chat: Conversation) -> None:
@@ -176,6 +230,12 @@ class MaxBot:
         self._send(chat, text, buttons=MENU)
 
     def _select(self, chat: Conversation, command: str, argument: str) -> None:
+        if not argument:
+            if command == "/group":
+                self._course_picker(chat, "saved")
+            else:
+                self._teacher_picker(chat, "saved", 0)
+            return
         snapshot = self.schedules.snapshot()
         if target := self._target(
             chat, command.removeprefix("/"), argument, snapshot, command
@@ -183,6 +243,152 @@ class MaxBot:
             target_type, target_name = target
             self.storage.set_binding(chat.chat_id, chat.scope, target_name, target_type)
             self._menu(chat)
+
+    def _course_picker(self, chat: Conversation, mode: str) -> None:
+        self._send(
+            chat,
+            "Выберите курс.",
+            buttons=[
+                [
+                    CallbackButton(f"{course} курс", f"/pick {mode} groups {course}")
+                    for course in pair
+                ]
+                for pair in ((1, 2), (3, 4))
+            ]
+            + ([["Другое расписание"], ["Меню"]] if mode == "preview" else [["Меню"]]),
+        )
+
+    def _choice_page(
+        self,
+        chat: Conversation,
+        mode: str,
+        kind: str,
+        names: list[str],
+        page: int,
+        course: int | None = None,
+    ) -> None:
+        size = 24 if kind == "group" else 12
+        columns = 2 if kind == "group" else 1
+        title = f"Группы {course} курса" if kind == "group" else "Преподаватели"
+        back: list[str | CallbackButton] = ["Меню"]
+        if course:
+            back.insert(0, CallbackButton("Курсы", f"/pick {mode} courses"))
+        elif mode == "preview":
+            back = ["Другое расписание", "Меню"]
+        if not names:
+            self._send(chat, f"{title}\nСписок пока пуст.", buttons=[back])
+            return
+        pages = (len(names) + size - 1) // size
+        page = min(page, pages - 1)
+        entries = [
+            CallbackButton(
+                name.upper() if course else name, f"/pick {mode} {kind} {name}"
+            )
+            for name in names[page * size : (page + 1) * size]
+        ]
+        rows: list[list[str | CallbackButton]] = [
+            list(entries[index : index + columns])
+            for index in range(0, len(entries), columns)
+        ]
+        section = f"groups {course}" if course else "teachers"
+        navigation: list[str | CallbackButton] = []
+        if page:
+            navigation.append(
+                CallbackButton("Назад", f"/pick {mode} {section} {page - 1}")
+            )
+        if page + 1 < pages:
+            navigation.append(
+                CallbackButton("Далее", f"/pick {mode} {section} {page + 1}")
+            )
+        if navigation:
+            rows.append(navigation)
+        rows.append(back)
+        self._send(chat, f"{title} · {page + 1}/{pages}", buttons=rows)
+
+    def _teacher_picker(self, chat: Conversation, mode: str, page: int) -> None:
+        names = {
+            teacher_key(name): name
+            for name in available_teachers(self.schedules.snapshot())
+        }
+        self._add_replacement_teachers(names)
+        self._choice_page(
+            chat, mode, "teacher", sorted(names.values(), key=str.casefold), page
+        )
+
+    def _pick(self, chat: Conversation, today: dt.date, argument: str) -> None:
+        mode, _, choice = argument.partition(" ")
+        section, _, value = choice.partition(" ")
+        if mode not in {"saved", "preview"}:
+            return
+        if section == "courses":
+            self._course_picker(chat, mode)
+        elif section == "groups":
+            course, _, page = value.partition(" ")
+            if course in {"1", "2", "3", "4"} and (
+                not page or page.isascii() and page.isdecimal()
+            ):
+                self._choice_page(
+                    chat,
+                    mode,
+                    "group",
+                    self.schedules.snapshot().groups(int(course)),
+                    int(page or "0"),
+                    int(course),
+                )
+        elif section == "teachers":
+            if not value or value.isascii() and value.isdecimal():
+                self._teacher_picker(chat, mode, int(value or "0"))
+        elif section in {"group", "teacher"} and value:
+            if mode == "saved":
+                self._select(chat, f"/{section}", value)
+            elif target := self._target(
+                chat, section, value, self.schedules.snapshot(), f"/{section}"
+            ):
+                self._date_picker(chat, today, " ".join(target))
+
+    def _date_picker(self, chat: Conversation, date: dt.date, target: str = "") -> None:
+        if not target:
+            binding = self.storage.get_binding(chat.chat_id, chat.scope)
+            if binding is None:
+                self._menu(chat)
+                return
+            target = f"{binding['target_type']} {binding['target_name']}"
+        name = target.partition(" ")[2]
+        start = date.toordinal() - date.weekday()
+        limit = dt.date.max.toordinal()
+        dates = [
+            dt.date.fromordinal(i) for i in range(start, min(start + 7, limit + 1))
+        ]
+        weekdays = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+        entries = [
+            CallbackButton(
+                f"{weekdays[day.weekday()]} {day:%d.%m}",
+                f"/preview {day:%d.%m.%Y} {target}",
+            )
+            for day in dates
+        ]
+        rows: list[list[str | CallbackButton]] = [
+            list(entries[index : index + 2]) for index in range(0, len(entries), 2)
+        ]
+        navigation: list[str | CallbackButton] = [
+            CallbackButton(
+                label, f"/dates {dt.date.fromordinal(week):%d.%m.%Y} {target}"
+            )
+            for label, week in (("Назад", start - 7), ("Далее", start + 7))
+            if 1 <= week <= limit
+        ]
+        if navigation:
+            rows.append(navigation)
+        rows.extend([["Другое расписание"], ["Меню"]])
+        self._send(chat, f"{name} · выберите дату.", buttons=rows)
+
+    def _add_replacement_teachers(self, names: dict[str, str]) -> None:
+        try:
+            for value in self.replacements.recent_teachers():
+                for name in teacher_names(value):
+                    names.setdefault(teacher_key(name), name)
+        except (OSError, http.client.HTTPException, ValueError, RuntimeError):
+            logger.exception("Could not list teachers from replacements")
 
     def _target(
         self,
@@ -213,12 +419,7 @@ class MaxBot:
         names = {teacher_key(name): name for name in available_teachers(snapshot)}
         if key in names:
             return kind, names[key]
-        try:
-            for value in self.replacements.recent_teachers():
-                for name in teacher_names(value):
-                    names.setdefault(teacher_key(name), name)
-        except (OSError, http.client.HTTPException, ValueError, RuntimeError):
-            logger.exception("Could not list teachers from replacements")
+        self._add_replacement_teachers(names)
         if key in names:
             return kind, names[key]
         matches = sorted(
@@ -231,7 +432,8 @@ class MaxBot:
             text = "Уточните фамилию и инициалы:\n" + "\n".join(
                 f"{command} {name}" for name in matches[:10]
             )
-        self._send(chat, text)
+        buttons = [[CallbackButton(name, f"{command} {name}")] for name in matches[:10]]
+        self._send(chat, text, buttons=buttons + [["Меню"]])
         return None
 
     def _show_date(self, chat: Conversation, command: str, argument: str) -> None:
@@ -324,7 +526,13 @@ class MaxBot:
         formatter = (
             format_teacher_schedule if target_type == "teacher" else format_schedule
         )
-        self._send(chat, formatter(schedule, note), formatted=True)
+        date_action = f"/dates {date:%d.%m.%Y} {target_type} {target_name}"
+        self._send(
+            chat,
+            formatter(schedule, note),
+            buttons=[[CallbackButton("Другая дата", date_action)], ["Меню"]],
+            formatted=True,
+        )
 
     def _week(self, chat: Conversation, today: dt.date) -> None:
         binding = self.storage.get_binding(chat.chat_id, chat.scope)
@@ -362,7 +570,7 @@ class MaxBot:
         except KeyError:
             self._missing_target(chat)
             return
-        self._send(chat, "\n\n".join(days), formatted=True)
+        self._send(chat, "\n\n".join(days), buttons=[["Меню"]], formatted=True)
 
     def _calendar(self, chat: Conversation, action: str) -> None:
         if not self.calendar_public_url:
@@ -395,22 +603,28 @@ class MaxBot:
                 )
                 return
             if chat.group:
-                self._send(chat, "Отправил ссылку в личный чат.")
+                self._send(chat, "Отправил ссылку в личный чат.", buttons=[["Меню"]])
         elif action in {"short", "full"}:
             self.storage.set_calendar_format(chat.user_id, action)
             label = "Короткий" if action == "short" else "Полный"
-            self._send(chat, f"{label} формат включён для ваших подписок.")
+            self._send(
+                chat,
+                f"{label} формат включён для ваших подписок.",
+                buttons=[["Календарь"], ["Меню"]],
+            )
         elif action == "revoke":
             self._send(
                 chat,
                 "Отозвать ваши личные ссылки, созданные в этом чате?",
-                buttons=[["Подтвердить отзыв"], ["Календарь"]],
+                buttons=[["Подтвердить отзыв"], ["Календарь"], ["Меню"]],
             )
         elif action == "confirm":
             count = self.storage.revoke_calendars(
                 chat.chat_id, chat.scope, chat.user_id
             )
-            self._send(chat, f"Отозвано ссылок: {count}.")
+            self._send(
+                chat, f"Отозвано ссылок: {count}.", buttons=[["Календарь"], ["Меню"]]
+            )
         else:
             self._send(
                 chat,
@@ -421,10 +635,11 @@ class MaxBot:
                     ["Короткий формат"],
                     ["Полный формат"],
                     ["Отозвать ссылки"],
+                    ["Меню"],
                 ],
             )
 
-    def _autopost(self, chat: Conversation, action: str) -> None:
+    def _autopost(self, chat: Conversation, argument: str) -> None:
         if not self.autopost_enabled:
             self._send(chat, "Автоотправка отключена на сервере.")
             return
@@ -432,23 +647,44 @@ class MaxBot:
         if binding is None:
             self._send(chat, "Сначала выберите группу или преподавателя.", buttons=MENU)
             return
+        action, _, target = argument.partition(" ")
+        action = action.casefold()
         if action in {"on", "off"}:
-            self.storage.set_autopost(
+            target_type, _, target_name = target.partition(" ")
+            expected = (
+                (target_type, target_name)
+                if target
+                else (binding["target_type"], binding["target_name"])
+            )
+            updated = self.storage.set_autopost(
                 chat.chat_id,
                 chat.scope,
                 action == "on",
-                expected_target=(binding["target_type"], binding["target_name"]),
+                expected_target=expected,
             )
+            if not updated:
+                self._send(
+                    chat,
+                    "Расписание изменилось. Откройте настройки автоотправки заново.",
+                    buttons=[["Автоотправка"], ["Меню"]],
+                )
+                return
             binding = self.storage.get_binding(chat.chat_id, chat.scope)
-        enabled = bool(binding and binding["autopost"])
+            if binding is None:
+                self._menu(chat)
+                return
+        enabled = bool(binding["autopost"])
+        operation = "off" if enabled else "on"
+        toggle = CallbackButton(
+            "Выключить автоотправку" if enabled else "Включить автоотправку",
+            f"/autopost {operation} {binding['target_type']} {binding['target_name']}",
+        )
         self._send(
             chat,
             "Автоотправка включена. Бот пришлёт расписание, когда появится файл замен на завтра."
             if enabled
             else "Автоотправка выключена.",
-            buttons=[
-                ["Выключить автоотправку" if enabled else "Включить автоотправку"]
-            ],
+            buttons=[[toggle], ["Меню"]],
         )
 
 

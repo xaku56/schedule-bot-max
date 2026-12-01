@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from app.max_api import MaxAPI
+from app.max_api import CallbackButton, MaxAPI
 from app.max_bot import MaxBot
 from app.schedule_service import ScheduleSnapshot
 from app.storage import Storage
@@ -18,6 +18,22 @@ def message(text, user_id=7, chat_type="dialog", chat_id=90):
             "sender": {"user_id": user_id, "is_bot": False},
             "recipient": {"chat_type": chat_type, "chat_id": chat_id},
             "body": {"text": text},
+        },
+    }
+
+
+def callback(payload, user_id=7, chat_type="dialog", chat_id=90):
+    return {
+        "update_type": "message_callback",
+        "callback": {
+            "callback_id": "press.1",
+            "user": {"user_id": user_id, "is_bot": False},
+            "payload": payload,
+        },
+        "message": {
+            "sender": {"user_id": 1, "is_bot": True},
+            "recipient": {"chat_type": chat_type, "chat_id": chat_id},
+            "body": {"mid": "menu.1"},
         },
     }
 
@@ -56,6 +72,38 @@ class MaxAPITests(unittest.TestCase):
                 },
             },
         )
+
+    @patch("app.max_api.http.client.HTTPSConnection")
+    def test_sends_native_callback_buttons_and_answers_the_click(self, connection_type):
+        connection = connection_type.return_value
+        response = connection.getresponse.return_value
+        response.status = 200
+        response.read.side_effect = [b'{"message": {}}', b'{"success": true}']
+        api = MaxAPI("test-token")
+
+        api.send(
+            -90,
+            "Выберите курс",
+            buttons=[[CallbackButton("1 курс", "/pick saved groups 1")]],
+            group=True,
+        )
+        api.answer_callback("press.1")
+
+        send, answer = connection.request.call_args_list
+        self.assertEqual(send.args, ("POST", "/messages?chat_id=-90"))
+        self.assertEqual(
+            json.loads(send.kwargs["body"])["attachments"][0]["payload"]["buttons"],
+            [
+                [
+                    {
+                        "type": "callback",
+                        "text": "1 курс",
+                        "payload": "/pick saved groups 1",
+                    }
+                ]
+            ],
+        )
+        self.assertEqual(answer.args, ("POST", "/answers?callback_id=press.1"))
 
     @patch("app.max_api.http.client.HTTPSConnection")
     def test_rejects_invalid_update_page(self, connection_type):
@@ -121,7 +169,81 @@ class MaxBotTests(unittest.TestCase):
             {"update_type": "bot_started", "user": {"user_id": 7}}, self.today
         )
         self.assertEqual(self.api.send.call_args.args[0], 7)
-        self.assertIn("Сегодня", self.api.send.call_args.kwargs["buttons"][0])
+        self.assertEqual(self.menu_button("Сегодня").payload, "/today")
+
+    def menu_button(self, label):
+        return next(
+            button
+            for row in self.api.send.call_args.kwargs["buttons"]
+            for button in row
+            if button.text == label
+        )
+
+    def click(self, label, **chat):
+        self.bot.handle(callback(self.menu_button(label).payload, **chat), self.today)
+
+    def test_click_on_deleted_message_is_acknowledged_without_an_action(self):
+        event = callback("/group")
+        event["message"] = None
+        self.bot.handle(event, self.today)
+        self.api.answer_callback.assert_called_once_with("press.1")
+        self.api.send.assert_not_called()
+
+    def test_group_can_be_selected_by_course_buttons_in_group_chat(self):
+        chat = {"chat_type": "chat", "chat_id": -90}
+        self.bot.handle(message("/start", **chat), self.today)
+        self.click("Выбрать группу", **chat)
+        self.click("1 курс", **chat)
+        self.click("11 АРХ", **chat)
+        self.assertEqual(self.storage.get_binding(-90, 1)["target_name"], "11 арх")
+        self.assertIsNone(self.storage.get_binding(7, None))
+        self.api.answer_callback.assert_called_with("press.1")
+
+    def test_teacher_button_selects_a_teacher_from_a_later_page(self):
+        self.replacements.recent_teachers.return_value = [
+            f"Александров{letter} И. И." for letter in "абвгдежзиклмнопр"
+        ]
+        self.bot.handle(message("/start"), self.today)
+        self.click("Выбрать преподавателя")
+        self.click("Далее")
+        self.click("Иванов И. И.")
+        self.assertEqual(
+            self.storage.get_binding(7, None)["target_name"], "Иванов И. И."
+        )
+        self.assertEqual(self.storage.get_binding(7, None)["target_type"], "teacher")
+
+    def test_preview_uses_buttons_to_pick_a_date_without_changing_the_binding(self):
+        self.bot.handle(message("/group 11 АРХ"), self.today)
+        self.click("Другое расписание")
+        self.click("Преподаватель")
+        self.click("Иванов И. И.")
+        self.click("Пн 12.10")
+        reply = self.api.send.call_args.args[1]
+        self.assertIn("Преподаватель:", reply)
+        self.assertIn("Рисунок", reply)
+        self.assertEqual(self.storage.get_binding(7, None)["target_type"], "group")
+
+    def test_saved_date_picker_runs_without_commands(self):
+        self.bot.handle(message("/group 11 АРХ"), self.today)
+        self.click("На дату")
+        self.storage.set_binding(7, None, "Иванов И. И.", "teacher")
+        self.click("Пн 12.10")
+        reply = self.api.send.call_args.args[1]
+        self.assertIn("Группа:", reply)
+        self.assertIn("Рисунок", reply)
+        self.assertEqual(self.storage.get_binding(7, None)["target_type"], "teacher")
+
+    def test_autopost_button_cannot_change_a_new_shared_selection(self):
+        chat = {"chat_type": "chat", "chat_id": -90}
+        self.bot.handle(message("/group 11 АРХ", **chat), self.today)
+        self.click("Автоотправка", **chat)
+        old_button = self.menu_button("Включить автоотправку")
+        self.storage.set_binding(-90, 1, "Иванов И. И.", "teacher")
+
+        self.bot.handle(callback(old_button.payload, **chat), self.today)
+
+        self.assertEqual(self.storage.autopost_bindings(), [])
+        self.assertIn("Расписание изменилось", self.api.send.call_args.args[1])
 
     def test_group_selection_persists_and_applies_replacement(self):
         self.bot.handle(message("/group 11АРХ"), self.today)
@@ -255,7 +377,7 @@ class MaxBotTests(unittest.TestCase):
     def test_group_messages_use_explicit_commands(self):
         chat = {"chat_type": "chat", "chat_id": -90}
         self.bot.handle(message("/group 11 АРХ", **chat), self.today)
-        self.assertIn("/tomorrow", self.api.send.call_args.kwargs["buttons"][0])
+        self.assertEqual(self.menu_button("Завтра").payload, "/tomorrow")
         self.api.reset_mock()
         self.bot.handle(message("Завтра", **chat), self.today)
         self.api.send.assert_not_called()

@@ -239,6 +239,18 @@ def _event_id(update: dict[str, Any], payload: str) -> str | None:
     update_type = update["update_type"]
     if update_type not in UPDATE_TYPES:
         return None
+    if update_type == "message_callback":
+        callback = update.get("callback")
+        if not isinstance(callback, dict) or not isinstance(callback.get("user"), dict):
+            raise ValueError("Invalid message_callback fields")
+        callback_id = callback.get("callback_id")
+        if not isinstance(callback_id, str) or not callback_id.strip():
+            raise ValueError("Invalid message_callback ID")
+        if callback["user"].get("is_bot") or not isinstance(
+            callback.get("payload"), str
+        ):
+            return None
+        return "callback:" + hashlib.sha256(callback_id.encode("utf-8")).hexdigest()
     if update_type == "bot_started":
         if not isinstance(update.get("user"), dict):
             raise ValueError("Invalid bot_started user")
