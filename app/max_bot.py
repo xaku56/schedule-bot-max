@@ -8,6 +8,11 @@ from dataclasses import dataclass
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .announcement_service import (
+    Announcement,
+    AnnouncementRepository,
+    format_announcement,
+)
 from .autopost import AutopostService
 from .calendar_service import CalendarService
 from .config import Config
@@ -282,6 +287,8 @@ class MaxBot:
             if binding
             else "Выберите группу или преподавателя."
         )
+        if isinstance(announcement := self.storage.get_announcement(), Announcement):
+            text += "\n\n" + format_announcement(announcement)
         self._send(chat, text, buttons=MENU)
 
     def _select(self, chat: Conversation, command: str, argument: str) -> None:
@@ -790,6 +797,10 @@ def run(config: Config) -> None:
     storage = Storage(config.data_dir)
     schedules = ScheduleRepository(storage, config.schedule_url)
     replacements = ReplacementRepository(config.replacements_url)
+    announcements = AnnouncementRepository(
+        config.announcement_url,
+        ignored_titles=config.announcement_ignored_titles,
+    )
     api = MaxAPI(config.token)
     bot = MaxBot(
         api,
@@ -801,7 +812,12 @@ def run(config: Config) -> None:
         autopost_enabled=config.autopost_enabled,
     )
     autopost = AutopostService(
-        storage, schedules, replacements, api, config.numerator_week_start
+        storage,
+        schedules,
+        replacements,
+        api,
+        config.numerator_week_start,
+        announcements=announcements,
     )
 
     def validate_semester() -> None:
@@ -852,6 +868,10 @@ def run(config: Config) -> None:
                     logger.exception(
                         "Could not check replacements for automatic delivery"
                     )
+                try:
+                    autopost.run_announcements(send=True)
+                except (OSError, http.client.HTTPException, ValueError, RuntimeError):
+                    logger.exception("Could not check site announcements")
                 next_autopost = time.monotonic() + config.replacement_check_minutes * 60
 
             if webhook:

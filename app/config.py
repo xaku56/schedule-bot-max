@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .announcement_service import DEFAULT_ANNOUNCEMENT_URL, DEFAULT_IGNORED_TITLES
 from .webhook import WEBHOOK_PATH
 
 DEFAULT_SCHEDULE_URL = "https://disk.yandex.ru/d/tF4sAFicQhzBdA"
@@ -86,6 +87,8 @@ class Config:
     webhook_url: str = ""
     webhook_port: int = 8766
     webhook_secret: str = field(default="", repr=False)
+    announcement_url: str = DEFAULT_ANNOUNCEMENT_URL
+    announcement_ignored_titles: tuple[str, ...] = DEFAULT_IGNORED_TITLES
 
     @property
     def expected_semester(self) -> str:
@@ -132,6 +135,15 @@ class Config:
                 "Set MAX_WEBHOOK_URL when MAX_WEBHOOK_SECRET is configured"
             )
 
+        raw_ignored_titles = os.getenv("ANNOUNCEMENT_IGNORED_TITLES")
+        announcement_ignored_titles = (
+            DEFAULT_IGNORED_TITLES
+            if raw_ignored_titles is None
+            else tuple(
+                item.strip() for item in raw_ignored_titles.split(",") if item.strip()
+            )
+        )
+
         return cls(
             token=token,
             schedule_url=os.getenv("SCHEDULE_YANDEX_URL", DEFAULT_SCHEDULE_URL).strip(),
@@ -155,4 +167,8 @@ class Config:
             ),
             autopost_enabled=os.getenv("AUTOPOST_ENABLED", "true").strip().casefold()
             in {"1", "true", "on", "yes", "да"},
+            announcement_url=os.getenv(
+                "ANNOUNCEMENT_URL", DEFAULT_ANNOUNCEMENT_URL
+            ).strip(),
+            announcement_ignored_titles=announcement_ignored_titles,
         )
