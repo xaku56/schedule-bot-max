@@ -91,7 +91,9 @@ class AnnouncementTests(unittest.TestCase):
         self.assertIsNotNone(parsed)
         assert parsed is not None
         self.assertEqual(parsed.title, "День открытых дверей")
-        self.assertIn("Приглашаем абитуриентов и родителей 15 мая в 11:00.", parsed.body)
+        self.assertIn(
+            "Приглашаем абитуриентов и родителей 15 мая в 11:00.", parsed.body
+        )
         self.assertIn(
             "странице приёмной комиссии (https://sask64.gosuslugi.ru/abiturientam)",
             parsed.body,
@@ -122,7 +124,9 @@ class AnnouncementTests(unittest.TestCase):
         )
 
     def test_parse_returns_none_when_no_banner(self) -> None:
-        self.assertIsNone(parse_announcement("<html><body><p>Обычная страница</p></body></html>"))
+        self.assertIsNone(
+            parse_announcement("<html><body><p>Обычная страница</p></body></html>")
+        )
 
     def test_autopost_announcements_sends_once_and_updates_on_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -221,7 +225,9 @@ class AnnouncementTests(unittest.TestCase):
             menu_text = api.messages[0][3]
             self.assertIn("Выбрано расписание: 11 ис.", menu_text)
             self.assertIn("📢 День открытых дверей", menu_text)
-            self.assertIn("Полный текст объявления для студентов и абитуриентов.", menu_text)
+            self.assertIn(
+                "Полный текст объявления для студентов и абитуриентов.", menu_text
+            )
 
 
 if __name__ == "__main__":
